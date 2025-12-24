@@ -1,0 +1,236 @@
+echo "🔍 Checking for Redis Cloud API credentials..."
+
+# Check if Redis Cloud API credentials are available
+if [ -z "{{{githubVarsOpen}}} secrets.REDIS_ACCOUNT_KEY  {{{githubVarsClose}}}" ] || [ -z "{{{githubVarsOpen}}} secrets.REDIS_USER_KEY  {{{githubVarsClose}}}" ]; then
+  echo "⚠️ Redis Cloud API credentials not found. Skipping Redis provisioning."
+  echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+  exit 0
+fi
+
+echo "✅ Redis Cloud API credentials found - provisioning database..."
+REDIS_API_BASE="https://api.redislabs.com/v1"
+REDIS_ACCOUNT_KEY="{{{githubVarsOpen}}} secrets.REDIS_ACCOUNT_KEY  {{{githubVarsClose}}}"
+REDIS_USER_KEY="{{{githubVarsOpen}}} secrets.REDIS_USER_KEY  {{{githubVarsClose}}}"
+DB_NAME="{{projectName}}-cache"
+
+# Function to call Redis Cloud API
+redis_api() {
+  local method="$1"
+  local endpoint="$2"
+  local data="$3"
+
+  if [ -n "$data" ]; then
+    curl -s -X "$method" "${REDIS_API_BASE}${endpoint}" \
+      -H "x-api-key: ${REDIS_ACCOUNT_KEY}" \
+      -H "x-api-secret-key: ${REDIS_USER_KEY}" \
+      -H "Content-Type: application/json" \
+      -d "$data"
+  else
+    curl -s -X "$method" "${REDIS_API_BASE}${endpoint}" \
+      -H "x-api-key: ${REDIS_ACCOUNT_KEY}" \
+      -H "x-api-secret-key: ${REDIS_USER_KEY}" \
+      -H "Content-Type: application/json"
+  fi
+}
+
+# Test API connectivity
+echo "🔍 Testing Redis Cloud API connectivity..."
+API_TEST=$(redis_api "GET" "/")
+if echo "$API_TEST" | grep -q "error"; then
+  echo "❌ Failed to connect to Redis Cloud API:"
+  echo "$API_TEST" | jq -r '.message // .error // .'
+  echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+  exit 0
+fi
+echo "✅ Redis Cloud API connectivity verified"
+
+# Get subscriptions (fixed/flexible plans)
+echo "🔍 Listing Redis Cloud subscriptions..."
+SUBSCRIPTIONS=$(redis_api "GET" "/fixed/subscriptions")
+SUB_COUNT=$(echo "$SUBSCRIPTIONS" | jq '.subscriptions | length // 0')
+
+if [ "$SUB_COUNT" -eq 0 ]; then
+  # Try flexible subscriptions
+  SUBSCRIPTIONS=$(redis_api "GET" "/subscriptions")
+  SUB_COUNT=$(echo "$SUBSCRIPTIONS" | jq '.subscriptions | length // 0')
+  SUB_TYPE="flexible"
+else
+  SUB_TYPE="fixed"
+fi
+
+if [ "$SUB_COUNT" -eq 0 ]; then
+  echo "❌ No Redis Cloud subscriptions found. Please create one at https://cloud.redis.com"
+  echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+  exit 0
+fi
+
+if [ "$SUB_COUNT" -gt 1 ]; then
+  echo "⚠️ Multiple subscriptions found. Using the first one."
+fi
+
+SUBSCRIPTION_ID=$(echo "$SUBSCRIPTIONS" | jq -r '.subscriptions[0].id')
+echo "📋 Using subscription ID: $SUBSCRIPTION_ID (type: $SUB_TYPE)"
+
+# Check if database already exists
+echo "🔍 Checking for existing database: $DB_NAME..."
+if [ "$SUB_TYPE" = "fixed" ]; then
+  DATABASES=$(redis_api "GET" "/fixed/subscriptions/${SUBSCRIPTION_ID}/databases")
+else
+  DATABASES=$(redis_api "GET" "/subscriptions/${SUBSCRIPTION_ID}/databases")
+fi
+
+EXISTING_DB=$(echo "$DATABASES" | jq -r ".subscription[0].databases[] | select(.name == \"$DB_NAME\") | .databaseId // empty")
+
+if [ -n "$EXISTING_DB" ]; then
+  echo "✅ Database '$DB_NAME' already exists (ID: $EXISTING_DB)"
+  DATABASE_ID="$EXISTING_DB"
+else
+  # Create new database
+  echo "🔧 Creating new database: $DB_NAME..."
+
+  if [ "$SUB_TYPE" = "fixed" ]; then
+    CREATE_RESPONSE=$(redis_api "POST" "/fixed/subscriptions/${SUBSCRIPTION_ID}/databases" "{
+      \"name\": \"$DB_NAME\",
+      \"protocol\": \"redis\",
+      \"memoryLimitInGb\": 1,
+      \"supportOSSClusterApi\": false,
+      \"dataPersistence\": \"none\"
+    }")
+  else
+    CREATE_RESPONSE=$(redis_api "POST" "/subscriptions/${SUBSCRIPTION_ID}/databases" "{
+      \"name\": \"$DB_NAME\",
+      \"protocol\": \"redis\",
+      \"memoryLimitInGb\": 1,
+      \"supportOSSClusterApi\": false,
+      \"replication\": true,
+      \"dataEvictionPolicy\": \"volatile-lru\",
+      \"dataPersistence\": \"aof-every-1-second\"
+    }")
+  fi
+
+  # Check for task ID (async operation)
+  TASK_ID=$(echo "$CREATE_RESPONSE" | jq -r '.taskId // empty')
+
+  if [ -n "$TASK_ID" ]; then
+    echo "📋 Database creation started (Task ID: $TASK_ID)"
+    echo "⏳ Waiting for database to be ready..."
+
+    # Poll for task completion (max 5 minutes)
+    MAX_ATTEMPTS=60
+    ATTEMPT=1
+    while [ $ATTEMPT -le $MAX_ATTEMPTS ]; do
+      TASK_STATUS=$(redis_api "GET" "/tasks/${TASK_ID}")
+      STATUS=$(echo "$TASK_STATUS" | jq -r '.status // "unknown"')
+
+      if [ "$STATUS" = "processing-completed" ]; then
+        DATABASE_ID=$(echo "$TASK_STATUS" | jq -r '.response.resourceId // empty')
+        echo "✅ Database created successfully (ID: $DATABASE_ID)"
+        break
+      elif [ "$STATUS" = "processing-error" ]; then
+        echo "❌ Database creation failed:"
+        echo "$TASK_STATUS" | jq -r '.response.error.description // .response.error // .'
+        echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+        exit 0
+      fi
+
+      echo "  Attempt $ATTEMPT/$MAX_ATTEMPTS: Status = $STATUS"
+      sleep 5
+      ATTEMPT=$((ATTEMPT + 1))
+    done
+
+    if [ $ATTEMPT -gt $MAX_ATTEMPTS ]; then
+      echo "❌ Timeout waiting for database creation"
+      echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+      exit 0
+    fi
+  else
+    DATABASE_ID=$(echo "$CREATE_RESPONSE" | jq -r '.databaseId // empty')
+    if [ -z "$DATABASE_ID" ]; then
+      echo "❌ Failed to create database:"
+      echo "$CREATE_RESPONSE" | jq -r '.message // .error // .'
+      echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+      exit 0
+    fi
+    echo "✅ Database created (ID: $DATABASE_ID)"
+  fi
+fi
+
+# Get database details for connection info
+echo "🔍 Getting database connection details..."
+sleep 5  # Wait for database to be fully ready
+
+if [ "$SUB_TYPE" = "fixed" ]; then
+  DB_DETAILS=$(redis_api "GET" "/fixed/subscriptions/${SUBSCRIPTION_ID}/databases/${DATABASE_ID}")
+else
+  DB_DETAILS=$(redis_api "GET" "/subscriptions/${SUBSCRIPTION_ID}/databases/${DATABASE_ID}")
+fi
+
+# Extract connection details
+REDIS_HOST=$(echo "$DB_DETAILS" | jq -r '.publicEndpoint // .privateEndpoint // empty' | cut -d: -f1)
+REDIS_PORT=$(echo "$DB_DETAILS" | jq -r '.publicEndpoint // .privateEndpoint // empty' | cut -d: -f2)
+REDIS_PASSWORD=$(echo "$DB_DETAILS" | jq -r '.security.password // .password // empty')
+
+if [ -z "$REDIS_HOST" ] || [ -z "$REDIS_PORT" ]; then
+  echo "❌ Could not retrieve connection details"
+  echo "$DB_DETAILS" | jq .
+  echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+  exit 0
+fi
+
+# Build Redis URL
+if [ -n "$REDIS_PASSWORD" ]; then
+  REDIS_URL="rediss://default:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}"
+else
+  REDIS_URL="rediss://${REDIS_HOST}:${REDIS_PORT}"
+fi
+
+echo "✅ Retrieved connection details:"
+echo "   Host: $REDIS_HOST"
+echo "   Port: $REDIS_PORT"
+echo "   URL: rediss://***@${REDIS_HOST}:${REDIS_PORT}"
+
+# Store in AWS Secrets Manager
+echo "🔐 Storing credentials in AWS Secrets Manager..."
+SECRET_NAME="{{projectName}}/redis"
+
+# Create secret JSON
+SECRET_JSON=$(cat <<ENDJSON
+{
+  "REDIS_URL": "$REDIS_URL",
+  "REDIS_HOST": "$REDIS_HOST",
+  "REDIS_PORT": "$REDIS_PORT",
+  "REDIS_PASSWORD": "$REDIS_PASSWORD",
+  "REDIS_SSL_ENABLED": "true"
+}
+ENDJSON
+)
+
+# Check if secret exists
+EXISTING_SECRET=$(aws secretsmanager describe-secret --secret-id "$SECRET_NAME" 2>/dev/null || echo "")
+
+if [ -n "$EXISTING_SECRET" ]; then
+  echo "🔄 Updating existing secret: $SECRET_NAME"
+  if ! aws secretsmanager put-secret-value \
+    --secret-id "$SECRET_NAME" \
+    --secret-string "$SECRET_JSON"; then
+    echo "❌ Failed to update secret in AWS Secrets Manager"
+    echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+    exit 0
+  fi
+else
+  echo "🔒 Creating new secret: $SECRET_NAME"
+  if ! aws secretsmanager create-secret \
+    --name "$SECRET_NAME" \
+    --description "Redis credentials for {{projectName}} (provisioned via Redis Cloud API)" \
+    --secret-string "$SECRET_JSON" \
+    --tags "Key=Project,Value={{projectName}}" "Key=Environment,Value=${ENVIRONMENT}" "Key=ManagedBy,Value=extension-redis"; then
+    echo "❌ Failed to create secret in AWS Secrets Manager"
+    echo "REDIS_PROVISIONED=false" >> $GITHUB_OUTPUT
+    exit 0
+  fi
+fi
+
+echo "✅ Redis credentials stored in AWS Secrets Manager: $SECRET_NAME"
+echo "REDIS_PROVISIONED=true" >> $GITHUB_OUTPUT
+echo "REDIS_SECRET_NAME=$SECRET_NAME" >> $GITHUB_OUTPUT
+exit 0

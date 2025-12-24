@@ -1,0 +1,101 @@
+{
+  "version": "3.0.0",
+  "metadata": {
+    "id": "extension-redis",
+    "name": "Redis Cloud Cache",
+    "kind": "extension",
+    "type": "cache",
+    "layers": [
+      "backend",
+      "cicd"
+    ],
+    "description": "Redis Cloud (cloud.redis.com) caching integration with auto-provisioning via API",
+    "version": "1.0.0",
+    "author": "Genesis Team",
+    "affiliateUrl": "https://cloud.redis.com",
+    "tags": [
+      "cache",
+      "redis",
+      "redis-cloud"
+    ],
+    "providers": [
+      "aws"
+    ],
+    "compatibleWith": [
+      "spring",
+      "drf"
+    ],
+    "requires": [
+      "github",
+      "aws"
+    ],
+    "springProfiles": [
+      "redis"
+    ],
+    "providesFragments": {
+      "cache-provider": {
+        "mode": "conflict",
+        "notes": "Provides Redis caching via Redis Cloud API"
+      },
+      "redis-cloud-provision": {
+        "mode": "append",
+        "notes": "Provisions Redis Cloud database via API and stores credentials in AWS Secrets Manager"
+      },
+      "docker-compose-redis": {
+        "mode": "append",
+        "notes": "Adds local Redis service for development"
+      }
+    },
+    "onConflict": {
+      "message": "Choose only one cache provider (extension-redis or extension-memorydb)"
+    }
+  },
+  "scaffoldConfigTemplate": [
+    {
+      "key": "redisAccountKey",
+      "label": "Redis Cloud Account Key",
+      "type": "password",
+      "required": true,
+      "secret": true,
+      "description": "API Account Key from cloud.redis.com (Access Management > API Keys > click 'Show')",
+      "category": "configuration",
+      "gitStoreKey": "REDIS_ACCOUNT_KEY"
+    },
+    {
+      "key": "redisUserKey",
+      "label": "Redis Cloud User Key",
+      "type": "password",
+      "required": true,
+      "secret": true,
+      "description": "API User Key from cloud.redis.com (Access Management > API Keys > click 'Add' to create)",
+      "category": "configuration",
+      "gitStoreKey": "REDIS_USER_KEY"
+    }
+  ],
+  "dependencies": {
+    "gradle": [
+      "implementation 'org.springframework.boot:spring-boot-starter-data-redis'",
+      "implementation 'org.springframework.boot:spring-boot-starter-cache'",
+      "implementation 'io.lettuce:lettuce-core'"
+    ],
+    "maven": [
+      "<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-redis</artifactId></dependency>",
+      "<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-cache</artifactId></dependency>",
+      "<dependency><groupId>io.lettuce</groupId><artifactId>lettuce-core</artifactId></dependency>"
+    ],
+    "pip": [
+      "django-redis==5.4.0",
+      "redis==5.0.1"
+    ]
+  },
+  "generation": {
+    "files": {
+      "remove": []
+    },
+    "layers": {
+      "backend": {},
+      "cicd": {}
+    }
+  },
+  "runtimeConfigTemplate": []
+}
